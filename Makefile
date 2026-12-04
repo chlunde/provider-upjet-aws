@@ -67,6 +67,13 @@ SUBPACKAGES ?= monolith
 ifeq ($(strip $(SUBPACKAGES)),*)
 override SUBPACKAGES := $(filter-out monolith,$(shell find cmd/provider -type d -maxdepth 1 -mindepth 1 | cut -d/ -f3))
 endif
+# FAMILY_BUILD_TAGS=true builds each family with build tags so it links
+# only its own controllers and the API groups it needs, not all of them.
+# See go.build.families.
+FAMILY_BUILD_TAGS ?= false
+ifeq ($(FAMILY_BUILD_TAGS),true)
+GO_STATIC_PACKAGES ?= $(GO_PROJECT)/cmd/generator
+endif
 GO_STATIC_PACKAGES ?= $(GO_PROJECT)/cmd/generator ${SUBPACKAGES:%=$(GO_PROJECT)/cmd/provider/%}
 GO_LDFLAGS += -X $(GO_PROJECT)/internal/version.Version=$(VERSION)
 GO_SUBDIRS += cmd internal apis generate config
@@ -472,6 +479,32 @@ delete-build-tags:
 	@$(INFO) Untagging source files.
 	@EXTRA_BUILDTAGGER_ARGS="--delete" RESTORE_DEEPCOPY_TAGS="true" ./scripts/tag.sh || $(FAIL)
 	@$(OK) Untagging source files.
+endif
+
+ifeq ($(FAMILY_BUILD_TAGS),true)
+build.code.platform: go.build.families
+
+# Split registrations per group, tag the tree, build each family with
+# the tags from hack/familytags (e.g. s3 -> "... s3 s3control sns sqs"),
+# then restore the untagged tree on any exit, including Ctrl-C.
+go.build.families:
+	@$(INFO) go build families $(PLATFORM)
+	@restore() { \
+		EXTRA_BUILDTAGGER_ARGS="--delete" RESTORE_DEEPCOPY_TAGS="true" ./scripts/tag.sh; \
+		git checkout -- apis/*/zz_register.go config/*/provider.go; \
+		git clean -fq -- 'apis/*/zz_register_*.go' 'config/*/zz_provider_*.go'; \
+	}; \
+	trap restore EXIT; trap 'exit 1' INT TERM; \
+	$(GOHOST) run ./hack/splitregister apis/cluster apis/namespaced config/cluster config/namespaced && \
+	BUILDTAGGER_DOWNLOAD_URL=$(BUILDTAGGER_DOWNLOAD_URL) ./scripts/tag.sh && \
+	for p in $(SUBPACKAGES); do \
+		tags=$$($(GOHOST) run ./hack/familytags $$p) && \
+		echo "$$p: $$tags" && \
+		CGO_ENABLED=0 $(GO) build -v -o $(GO_OUT_DIR)/$$p$(GO_OUT_EXT) $(GO_STATIC_FLAGS) -tags "$$tags $(GO_TAGS)" ./cmd/provider/$$p || exit 1; \
+	done || $(FAIL)
+	@$(OK) go build families $(PLATFORM)
+
+.PHONY: go.build.families
 endif
 
 # TODO: Temporary workaround for https://github.com/crossplane/build/issues/61
